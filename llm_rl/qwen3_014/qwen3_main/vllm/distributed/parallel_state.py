@@ -25,8 +25,10 @@ If you only need to use the distributed environment without model/pipeline
 
 import contextlib
 import gc
+import hashlib
 import os
 import pickle
+import threading
 import weakref
 from collections import namedtuple
 from collections.abc import Callable
@@ -93,6 +95,25 @@ def _split_tensor_dict(
 
 
 _group_name_counter: dict[str, int] = {}
+_local_group_creation_lock = threading.Lock()
+
+
+def _new_group_with_stable_local_name(ranks, backend, key, pg_options=None):
+    """v0.11 local-group protocol, independent of process-local PG counts."""
+    import torch.distributed.distributed_c10d as c10d
+    expected=tuple(sorted(map(int,ranks)))
+
+    def stable_hash(actual):
+        actual=tuple(sorted(map(int,actual)))
+        if actual!=expected:
+            raise RuntimeError(f"Local group ranks changed: {expected} -> {actual}")
+        identity=f"vllm-local-pg:{key}:{backend}:{','.join(map(str,actual))}"
+        return hashlib.sha1(identity.encode(),usedforsecurity=False).hexdigest()
+
+    with _local_group_creation_lock:
+        with patch.object(c10d,'_hash_ranks_to_str',stable_hash):
+            return torch.distributed.new_group(ranks,backend=backend,
+                pg_options=pg_options,use_local_synchronization=True,group_desc=key)
 
 
 def _get_unique_name(name: str) -> str:
@@ -313,6 +334,7 @@ class GroupCoordinator:
         use_device_communicator: bool,  # whether to use device communicator
         use_message_queue_broadcaster: bool = False,
         group_name: str | None = None,
+        use_local_synchronization: bool = False,
     ):
         group_name = group_name or "anonymous"
         self.unique_name = _get_unique_name(group_name)
@@ -343,12 +365,21 @@ class GroupCoordinator:
             logger.info("Sidecar singleton group reuses world process groups: %s", group_name)
         else:
             for ranks in group_ranks:
-                device_group = torch.distributed.new_group(
-                    ranks, backend=torch_distributed_backend
-                )
+                if use_local_synchronization and self.rank not in ranks:
+                    continue
+                if use_local_synchronization:
+                    device_group = _new_group_with_stable_local_name(
+                        ranks,torch_distributed_backend,self.unique_name+":device")
+                else:
+                    device_group = torch.distributed.new_group(
+                        ranks, backend=torch_distributed_backend)
                 # CPU coordination must remain Gloo even on NPU.
                 with suppress_stdout():
-                    cpu_group = torch.distributed.new_group(ranks, backend="gloo")
+                    if use_local_synchronization:
+                        cpu_group = _new_group_with_stable_local_name(
+                            ranks,"gloo",self.unique_name+":cpu")
+                    else:
+                        cpu_group = torch.distributed.new_group(ranks, backend="gloo")
                 if self.rank in ranks:
                     self.ranks = ranks
                     self.world_size = len(ranks)
@@ -1085,6 +1116,7 @@ def init_model_parallel_group(
     use_message_queue_broadcaster: bool = False,
     group_name: str | None = None,
     use_device_communicator: bool = True,
+    use_local_synchronization: bool = False,
 ) -> GroupCoordinator:
     return GroupCoordinator(
         group_ranks=group_ranks,
@@ -1093,6 +1125,7 @@ def init_model_parallel_group(
         use_device_communicator=use_device_communicator,
         use_message_queue_broadcaster=use_message_queue_broadcaster,
         group_name=group_name,
+        use_local_synchronization=use_local_synchronization,
     )
 
 

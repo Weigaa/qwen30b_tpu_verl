@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from aclgraph_bucket_plan import (
@@ -33,10 +34,12 @@ def main() -> None:
     parser.add_argument("--response-cap", type=int, default=16384)
     args = parser.parse_args()
 
-    if args.batch_size != 32 or args.responses_per_prompt != 16:
-        raise SystemExit("the paper bucket planner requires batch=32 and n=16")
-    if not 1 <= args.bucket_count <= 32:
-        raise SystemExit("bucket count must be in [1,32]")
+    if args.batch_size not in (16,32) or args.responses_per_prompt < 1:
+        raise SystemExit("the bucket planner requires batch=16 or32 on16 ranks and positive n")
+    prompts_per_rank=args.batch_size//16
+    local_count=prompts_per_rank*args.responses_per_prompt
+    if not 1 <= args.bucket_count <= local_count:
+        raise SystemExit("bucket count must not exceed the two-prompt per-rank response count")
     baseline_dirs = [Path(value) for value in args.baseline_dir]
     history = _read_baseline_history(
         baseline_dirs, args.steps, args.responses_per_prompt,
@@ -62,17 +65,18 @@ def main() -> None:
         }
         rank_to_source = {
             rank: [
-                int(prompt_stats[rank * 2].source_idx),
-                int(prompt_stats[rank * 2 + 1].source_idx),
+                *[int(prompt_stats[rank*prompts_per_rank+j].source_idx) for j in range(prompts_per_rank)],
             ]
             for rank in range(16)
         }
         rank_lengths = rank_lengths_from_prompt_assignment(
-            prompts_by_source, rank_to_source)
+            prompts_by_source, rank_to_source,prompts_per_rank=prompts_per_rank)
         occupancy = predicted_global_occupancy(
-            rank_lengths, response_cap=args.response_cap)
+            rank_lengths, response_cap=args.response_cap,
+            max_local_batch_size=local_count)
         capture_sizes, padding = optimal_capture_sizes(
-            occupancy, args.bucket_count)
+            occupancy, args.bucket_count,
+            max_local_batch_size=local_count)
         exact = sum(
             int(size) * int(rounds) for size, rounds in occupancy.items()
         )
@@ -90,11 +94,15 @@ def main() -> None:
                 "exact_dynamic_programming_minimum_predicted_padding"
             ),
             "aclgraph_predicted_global_batch_histogram": {
-                str(size): int(occupancy.get(size, 0)) for size in range(1, 33)
+                str(size): int(occupancy.get(size, 0)) for size in range(1, local_count + 1)
             },
             "aclgraph_predicted_exact_lane_rounds": int(exact),
             "aclgraph_predicted_padding_lane_rounds": int(padding),
         })
+        if os.getenv("VERL_ROLLPACKER_TAIL_BATCHING") == "1":
+            # The online short-round winners are unknown here. Supply only
+            # the original historical lengths for bucketing the actual batch.
+            entries[-1]["rollpacker_length_prior"] = prompts_by_source
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(

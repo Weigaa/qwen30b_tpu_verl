@@ -23,7 +23,8 @@ import vllm
 from vllm.logger import init_logger
 from torch.distributed import Backend
 from vllm.distributed.parallel_state import (GroupCoordinator,
-                                             _get_unique_name, _register_group)
+                                             _get_unique_name, _register_group,
+                                             _new_group_with_stable_local_name)
 
 from vllm_ascend.distributed.device_communicators.npu_communicator import \
     NPUCommunicator
@@ -42,6 +43,7 @@ class GroupCoordinatorPatch(GroupCoordinator):
         use_device_communicator: bool,  # whether to use device communicator
         use_message_queue_broadcaster: bool = False,
         group_name: Optional[str] = None,
+        use_local_synchronization: bool = False,
     ):
         group_name = group_name or "anonymous"
         self.unique_name = _get_unique_name(group_name)
@@ -53,7 +55,10 @@ class GroupCoordinatorPatch(GroupCoordinator):
 
         self_device_group = None
         self_cpu_group = None
-        hccl_pg_options = create_hccl_pg_options(group_name)
+        # Unique subgroup names must retain the backend's DP/EP/MC2 buffer
+        # policies rather than silently selecting the generic larger buffer.
+        options_name = group_name.split("_elastic_", 1)[0] if use_local_synchronization else group_name
+        hccl_pg_options = create_hccl_pg_options(options_name)
 
         world_group = vllm.distributed.parallel_state._WORLD
         reuse_singleton = (
@@ -70,9 +75,17 @@ class GroupCoordinatorPatch(GroupCoordinator):
             logger.info("Sidecar singleton group reuses world process groups: %s", group_name)
         else:
             for ranks in group_ranks:
-                device_group = torch.distributed.new_group(
-                    ranks, backend=torch_distributed_backend, pg_options=hccl_pg_options)
-                cpu_group = torch.distributed.new_group(ranks, backend="gloo")
+                if use_local_synchronization and self.rank not in ranks:
+                    continue
+                if use_local_synchronization:
+                    device_group = _new_group_with_stable_local_name(
+                        ranks,torch_distributed_backend,self.unique_name+":device",hccl_pg_options)
+                    cpu_group = _new_group_with_stable_local_name(
+                        ranks,"gloo",self.unique_name+":cpu")
+                else:
+                    device_group = torch.distributed.new_group(
+                        ranks, backend=torch_distributed_backend, pg_options=hccl_pg_options)
+                    cpu_group = torch.distributed.new_group(ranks, backend="gloo")
                 if self.rank in ranks:
                     self.ranks = ranks
                     self.world_size = len(ranks)

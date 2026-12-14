@@ -96,7 +96,15 @@ def set_expandable_segments(enable: bool) -> None:
     if is_cuda_available:
         torch.cuda.memory._set_allocator_settings(f"expandable_segments:{enable}")
     if is_npu_available:
-        torch.npu.memory._set_allocator_settings(f"expandable_segments:{enable}")
+        if os.environ.get('ADAFLOOR_EXPERT_AVAILABILITY_FULL_GRAPH') == '1':
+            from vllm_ascend.worker.availability_graph_service import apply_phase_allocator
+            if not apply_phase_allocator(enable):
+                logger.warning('NPU_ALLOCATOR_PHASE_DEFERRED %s', json.dumps(dict(
+                    requested_expandable_segments=bool(enable), applied=False,
+                    reason='remote expert graph service still holds rollout allocator lease')))
+                return
+        else:
+            torch.npu.memory._set_allocator_settings(f"expandable_segments:{enable}")
         if os.environ.get("ADAFLOOR_FROZEN_INPUTS_DIR"):
             # Emit only after the actual setter succeeds; an env var is not
             # evidence of the allocator setting used for new allocations.

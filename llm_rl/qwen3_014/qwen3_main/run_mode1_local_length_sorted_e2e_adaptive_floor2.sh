@@ -276,14 +276,11 @@ if [[ "$KV_ADMISSION_REQUIRE_PROMPT_TOKENS" == "1" ]]; then
     PLAN_EXTRA_ARGS+=(--require-prompt-token-lengths)
 fi
 
-if [[ -n "${ADAFLOOR_FROZEN_INPUTS_DIR:-}" ]]; then
-    python3 "$ADAFLOOR_FROZEN_INPUT_TOOL" install "$ADAFLOOR_FROZEN_INPUTS_DIR" --destination "$PLAN_DIR"
+if [[ -n "${ADAFLOOR_FROZEN_INPUTS_DIR:-${ADAFLOOR_PREBUILT_PLAN_DIR:-}}" ]]; then
+    ADAFLOOR_FROZEN_INPUT_TOOL="${ADAFLOOR_FROZEN_INPUT_TOOL:-$PATCH_TREE/tools/frozen_graph_inputs.py}"
+    python3 "$ADAFLOOR_FROZEN_INPUT_TOOL" install "${ADAFLOOR_FROZEN_INPUTS_DIR:-$ADAFLOOR_PREBUILT_PLAN_DIR}" --destination "$PLAN_DIR"
     echo '[frozen inputs] reused exact parquet/oracle/rank/bucket plans; planner disabled'
 elif [[ "$HIERARCHICAL_DP2_EP8" == "1" ]]; then
-    if [[ "$KV_ADMISSION_REQUIRE_PROMPT_TOKENS" == "1" ]]; then
-        echo "prompt-inclusive KV admission is not implemented for hierarchical DP2/EP8" >&2
-        exit 2
-    fi
     if (( ACLGRAPH_BUCKET_COUNT > 0 )); then
         echo "adaptive ACLGraph bucket planning is not implemented for hierarchical DP2/EP8" >&2
         exit 2
@@ -295,6 +292,7 @@ elif [[ "$HIERARCHICAL_DP2_EP8" == "1" ]]; then
     if [[ "${DYNAMIC_DISABLE_TAIL_GUARD:-0}" == "1" ]]; then
         DP2_PLAN_EXTRA_ARGS+=(--disable-tail-guard)
     fi
+    if [[ "${DP2_EP8_REUSE_PLAN:-0}" != "1" ]]; then
     python3 -u "$PATCH_TREE/tools/build_dp2_ep8_adafloor_plan.py" \
         "${baseline_args[@]}" \
         --length-ema-decay "$LENGTH_EMA_DECAY" \
@@ -319,6 +317,7 @@ elif [[ "$HIERARCHICAL_DP2_EP8" == "1" ]]; then
         --max-cross-step-repair-swaps "$MAX_CROSS_STEP_REPAIR_SWAPS" \
         --repair-candidate-limit "$REPAIR_CANDIDATE_LIMIT" \
         "${DP2_PLAN_EXTRA_ARGS[@]}"
+    fi
 
     python3 - "$OPT_SUMMARY" "$PLAN_STEPS" <<'PY'
 import json

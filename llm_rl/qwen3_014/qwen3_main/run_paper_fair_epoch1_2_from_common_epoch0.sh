@@ -296,6 +296,10 @@ PY
         fi
     fi
 
+    if [[ "${COLD_CONTROLS_NO_FINAL_CHECKPOINT:-0}" == 1 ]] && (( 10#$epoch_tag + 1 == FAIR_TOTAL_EPOCHS )); then
+        VALIDATED_EPOCH_DIR="$epoch_dir"
+        return 0
+    fi
     marker="$epoch_dir/checkpoints/$CHECKPOINT_MODEL_DIR_NAME/latest_checkpointed_iteration.txt"
     if [[ ! -f "$marker" \
           || $(tr -d '[:space:]' < "$marker") != "$FAIR_TRAIN_STEPS" ]]; then
@@ -815,6 +819,9 @@ done
 checkpoint_dirs=()
 for epoch_dir in "${validated_epoch_dirs[@]}"; do
     checkpoint_dir="$epoch_dir/checkpoints"
+    if [[ "${COLD_CONTROLS_NO_FINAL_CHECKPOINT:-0}" == 1 && "$epoch_dir" == "${validated_epoch_dirs[-1]}" && ! -e "$checkpoint_dir" ]]; then
+        continue
+    fi
     if [[ "$checkpoint_dir" != "$run_dir/"epoch_*/checkpoints \
           || ! -d "$checkpoint_dir" ]]; then
         echo "[fair rerun] refusing unexpected checkpoint path: $checkpoint_dir" >&2

@@ -703,7 +703,10 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         from vllm_ascend.ops.common_fused_moe import (
             AscendFusedMoE, AscendSharedFusedMoE)
     elif use_legacy_fused_moe:
-        from vllm_ascend.ops.fused_moe_legacy import AscendFusedMoE
+        if os.getenv("ADAFLOOR_EXPERT_AVAILABILITY_STUDY") == "1":
+            from vllm_ascend.ops.availability_experiment import AscendFusedMoE
+        else:
+            from vllm_ascend.ops.fused_moe_legacy import AscendFusedMoE
         # The legacy eager MoE path is for Qwen-style routed experts and does
         # not define a SharedFusedMoE variant. Keep the newer shared-expert op
         # registered for models that need that name.

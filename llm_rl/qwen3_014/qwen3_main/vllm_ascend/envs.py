@@ -19,6 +19,16 @@
 #
 
 import os
+
+
+def _optional_expert_runtime_floor(name):
+    value=os.getenv(name)
+    if value is None or not value.strip():
+        return None
+    floor=int(value)
+    if floor<=0 or floor & (floor-1):
+        raise ValueError(f"{name} must be a positive power of two")
+    return floor
 from collections.abc import Callable
 from typing import Any
 
@@ -129,6 +139,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_ELASTIC_MIN_COMPUTE_GROUP_SIZE": lambda: int(
         os.getenv("VLLM_ASCEND_ELASTIC_MIN_COMPUTE_GROUP_SIZE", "8")
     ),
+    "VLLM_ASCEND_MODE4_RUNTIME_MIN_COMPUTE_GROUP_SIZE": lambda:
+        _optional_expert_runtime_floor("VLLM_ASCEND_MODE4_RUNTIME_MIN_COMPUTE_GROUP_SIZE"),
+    "VLLM_ASCEND_MODE5_RUNTIME_MIN_COMPUTE_GROUP_SIZE": lambda:
+        _optional_expert_runtime_floor("VLLM_ASCEND_MODE5_RUNTIME_MIN_COMPUTE_GROUP_SIZE"),
     "VLLM_ASCEND_ENABLE_DBO": lambda: bool(
         int(os.getenv("VLLM_ASCEND_ENABLE_DBO", "0"))
     ),

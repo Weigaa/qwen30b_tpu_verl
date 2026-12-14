@@ -1436,6 +1436,13 @@ class NPUModelRunner(GPUModelRunner):
                 self.vllm_config,
                 self.vllm_config.speculative_config,
             )
+        if os.getenv("VLLM_ASCEND_BOUNDARY_SHADOW", "0") == "1":
+            from vllm_ascend.worker.boundary_shadow import check_boundary
+            hidden_states = check_boundary(self, hidden_states, dict(
+                input_ids=input_ids, positions=positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds, **model_kwargs),
+                self.input_batch.num_reqs, "live")
         parity_limit = int(os.environ.get("VLLM_ASCEND_FULL_GRAPH_PARITY_STEPS", "0"))
         parity_count = getattr(self, "_full_graph_parity_count", 0)
         if (parity_count < parity_limit
@@ -1872,6 +1879,11 @@ class NPUModelRunner(GPUModelRunner):
             audit["local_prefill_iterations"] = audit.get("local_prefill_iterations", 0) + int(max_query_len > 1)
             audit["max_padded_tokens"] = max(audit.get("max_padded_tokens", 0), int(num_input_tokens))
             audit["padding_tokens"] = audit.get("padding_tokens", 0) + max(0, int(num_input_tokens) - int(total_num_scheduled_tokens))
+            if "rollpacker_scheduler_cap" in audit:
+                local = len(scheduler_output.num_scheduled_tokens)
+                audit["peak_local_scheduled"] = max(audit["peak_local_scheduled"], local)
+                if aclgraph_runtime_mode == CUDAGraphMode.FULL:
+                    audit["peak_local_full_decode"] = max(audit["peak_local_full_decode"], local)
 
         # Host-only diagnostics: a busy NPU or a sampling stack alone does
         # not prove decode progress or that FULL replay was selected.
@@ -2784,6 +2796,10 @@ class NPUModelRunner(GPUModelRunner):
             update_full_graph_params(self.attn_backend, self.update_stream, forward_context,
                                      num_tokens, self.vllm_config,
                                      self.speculative_config, positions.shape[0])
+
+        if os.getenv("VLLM_ASCEND_BOUNDARY_SHADOW", "0") == "1" and not is_profile:
+            from vllm_ascend.worker.boundary_shadow import check_boundary
+            hidden_states = check_boundary(self, hidden_states, model_kwargs, 0, "dummy")
 
         if self.use_aux_hidden_state_outputs:
             hidden_states, _ = hidden_states
@@ -3763,6 +3779,12 @@ class NPUModelRunner(GPUModelRunner):
             "with PAD_SLOT_ID=%s", len(slot_mappings), PAD_SLOT_ID)
 
     def capture_model(self) -> None:
+        profile_capture=os.getenv("VLLM_ROLLOUT_RESOURCE_PROFILE","0")=="1"
+        capture_start=time.perf_counter() if profile_capture else None
+        memory_audit = os.getenv("VLLM_ROLLOUT_MEMORY_OWNERSHIP_LOG", "0") == "1"
+        if memory_audit:
+            from verl.utils.npu_memory_audit import log_npu_memory_ownership
+            log_npu_memory_ownership("before_graph_capture")
         gpu_model_runner_cls = next((cls for cls in self.__class__.__mro__
                                      if cls.__name__ == "GPUModelRunner"),
                                     None)
@@ -3773,6 +3795,22 @@ class NPUModelRunner(GPUModelRunner):
         with _torch_cuda_wrapper(), _replace_gpu_model_runner_function_wrapper(
                 parent_module_name), self._isolate_live_kv_during_aclgraph_capture():
             GPUModelRunner.capture_model(self)
+        if memory_audit:
+            log_npu_memory_ownership("after_graph_capture")
+        if profile_capture:
+            from vllm_ascend.compilation.acl_graph import get_graph_params
+            params=get_graph_params();storages={}
+            for workspace in (getattr(params,"workspaces",{}) or {}).values():
+                if isinstance(workspace,torch.Tensor):
+                    storage=workspace.untyped_storage();storages[storage.data_ptr()]=storage.nbytes()
+            total=sum(storages.values())
+            self._resource_workspace_peak_bytes=max(getattr(self,"_resource_workspace_peak_bytes",0),total)
+            import json as profile_json
+            print("RESOURCE_GRAPH_CAPTURE "+profile_json.dumps(dict(
+                time=time.time(),step=int(os.getenv("VLLM_ROLLOUT_MEMORY_AUDIT_STEP","-1")),
+                rank=torch.distributed.get_rank(),active_ranks=list(get_dp_group().ranks),
+                duration_s=time.perf_counter()-capture_start,attention_workspace_bytes=total,
+                workspace_storages=len(storages))),flush=True)
 
     def reset_aclgraph_recapture_state(self, *, preserve_live_requests: bool = False) -> None:
         """Reset stale request/KV metadata before a post-sleep recapture.

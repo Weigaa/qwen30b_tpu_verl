@@ -35,6 +35,13 @@ class ShrinkAwareScheduleResult:
     fallback_reason: Optional[str] = None
 
 
+def _validate_capture_sizes(sizes, graph_count, local_responses):
+    if (not isinstance(sizes,list) or len(sizes)!=graph_count
+            or not all(isinstance(size,int) and size>0 for size in sizes)
+            or sizes!=sorted(set(sizes)) or sizes[-1]!=local_responses):
+        raise ValueError(f"invalid planned ACLGraph capture sizes: {sizes}; expected local maximum={local_responses}")
+
+
 def maybe_apply_aclgraph_bucket_plan(
     gen_batch: DataProto, rollout_config: Any
 ) -> Optional[list[int]]:
@@ -55,9 +62,12 @@ def maybe_apply_aclgraph_bucket_plan(
         raise ValueError("adaptive bucket selection requires dataset_item_idx/index")
     entry = _load_matching_rank_plan(str(plan_path), set(map(int, sample_ids)))
     sizes = entry.get("aclgraph_capture_sizes")
-    if (not isinstance(sizes, list) or len(sizes) != graph_count
-            or sizes != sorted(set(sizes)) or sizes[-1] != 32):
-        raise ValueError(f"invalid planned ACLGraph capture sizes: {sizes}")
+    rank_map=entry.get("rank_to_dataset_item_idx") or entry.get("rank_to_source_idx")
+    if not isinstance(rank_map,dict) or not rank_map or len(gen_batch)%len(rank_map):
+        raise ValueError("Graph plan must map the actual evenly distributed rollout batch")
+    if len({len(value) for value in rank_map.values()})!=1:
+        raise ValueError("Graph plan has unequal prompt counts across physical ranks")
+    _validate_capture_sizes(sizes,graph_count,len(gen_batch)//len(rank_map))
     if int(entry.get("aclgraph_bucket_count", -1)) != graph_count:
         raise ValueError("matched ACLGraph plan has a different bucket count")
     sizes = [int(value) for value in sizes]

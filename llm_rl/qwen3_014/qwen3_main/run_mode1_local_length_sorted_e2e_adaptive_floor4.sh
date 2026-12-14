@@ -342,6 +342,11 @@ if [[ "$KV_ADMISSION_REQUIRE_PROMPT_TOKENS" == "1" ]]; then
     planner_extra_args+=(--require-prompt-token-lengths)
 fi
 
+if [[ -n "${ADAFLOOR_FROZEN_INPUTS_DIR:-${ADAFLOOR_PREBUILT_PLAN_DIR:-}}" ]]; then
+    ADAFLOOR_FROZEN_INPUT_TOOL="${ADAFLOOR_FROZEN_INPUT_TOOL:-$PATCH_TREE/tools/frozen_graph_inputs.py}"
+    python3 "$ADAFLOOR_FROZEN_INPUT_TOOL" install "${ADAFLOOR_FROZEN_INPUTS_DIR:-$ADAFLOOR_PREBUILT_PLAN_DIR}" --destination "$PLAN_DIR"
+    echo '[frozen inputs] reused exact parquet/oracle/rank/bucket plans; planner disabled'
+else
 python3 "$PATCH_TREE/tools/build_mode1_length_sorted_e2e_plan.py" \
     "${baseline_args[@]}" \
     "${planner_extra_args[@]}" \
@@ -371,6 +376,7 @@ python3 "$PATCH_TREE/tools/build_mode1_length_sorted_e2e_plan.py" \
     --tail-guard-round-to "${TAIL_GUARD_ROUND_TO:-512}" \
     --max-cross-step-repair-swaps "$MAX_CROSS_STEP_REPAIR_SWAPS" \
     --repair-candidate-limit "$REPAIR_CANDIDATE_LIMIT"
+fi
 
 if [[ -n "${PHYSICAL_FLOOR_KV_CAPS:-}" ]]; then
     python3 "$PATCH_TREE/tools/promote_kv_admission_caps.py" \

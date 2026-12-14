@@ -249,6 +249,26 @@ def _mode1_runtime_audit(rollout, meta):
         # different ranks' previous generations across the epoch.
         rollout.model_runner._runtime_progress_step = 0
     rollout.model_runner._mode1_forward_audit = {}
+    if "rollpacker_max_num_seqs" in meta:
+        cap = int(meta["rollpacker_max_num_seqs"])
+        if scheduler.max_num_running_reqs != cap:
+            raise RuntimeError("RollPacker rollout/scheduler concurrency mismatch")
+        rollout.model_runner._mode1_forward_audit.update(
+            rollpacker_scheduler_cap=cap, peak_local_scheduled=0, peak_local_full_decode=0)
+    resource_profile=os.getenv("VLLM_ROLLOUT_RESOURCE_PROFILE")=="1"
+    if resource_profile:
+        import ray
+        logger.warning("RESOURCE_DEVICE_IDENTITY %s",json.dumps(dict(
+            rank=rank,pid=os.getpid(),step=meta.get("global_steps",-1),
+            ray_accelerator_ids=ray.get_runtime_context().get_accelerator_ids(),
+            visible_devices={key:os.getenv(key) for key in ('ASCEND_RT_VISIBLE_DEVICES','ASCEND_VISIBLE_DEVICES','NPU_VISIBLE_DEVICES')},
+            logical_device=torch.npu.current_device())))
+        pool=scheduler.kv_cache_manager.block_pool
+        pool._adafloor_profile_enabled=True
+        pool._adafloor_peak_used_blocks=0
+        pool._record_live_block_peak()
+    if os.getenv("VLLM_ASCEND_BOUNDARY_SHADOW") == "1":
+        rollout.model_runner._boundary_shadow_step = meta.get("global_steps", -1)
     worker_config = getattr(rollout.model_runner, "kv_cache_config", None)
     if (worker_config is not None
             and worker_config.num_blocks != core.kv_cache_configs[0].num_blocks):
@@ -269,6 +289,25 @@ def _mode1_runtime_audit(rollout, meta):
             preemptions=int(getattr(scheduler, "_adafloor_preemption_count", 0)) - start,
             **rollout.model_runner._mode1_forward_audit)
         logger.warning("MODE1_STEP_RUNTIME_AUDIT %s", json.dumps(report, sort_keys=True))
+        if resource_profile:
+            from vllm_ascend.compilation.acl_graph import get_graph_params
+            params=get_graph_params();workspace_storages={}
+            for workspace in (getattr(params,"workspaces",{}) or {}).values():
+                if isinstance(workspace,torch.Tensor):
+                    storage=workspace.untyped_storage()
+                    workspace_storages[storage.data_ptr()]=storage.nbytes()
+            used=pool._adafloor_peak_used_blocks
+            logger.warning("RESOURCE_HIGHWATER %s",json.dumps(dict(
+                step=meta.get("global_steps",-1),rank=rank,complete=complete,
+                num_blocks=pool.num_gpu_blocks,peak_used_blocks_including_null=used,
+                reserved_null_blocks=1,peak_live_blocks=max(0,used-1),
+                minimum_free_blocks=pool.num_gpu_blocks-used,block_size=block_size,
+                headroom_token_slots=(pool.num_gpu_blocks-used)*block_size,
+                attention_graph_workspace_bytes=max(sum(workspace_storages.values()),getattr(rollout.model_runner,"_resource_workspace_peak_bytes",0)),
+                attention_graph_workspace_storages=len(workspace_storages),
+                workspace_scope="Unique persistent graph Attention workspace storages, not opaque CANN/HCCL internal memory",
+                kv_scope="Unique in-use block-pool blocks including cached prefix references, sampled on every allocation and touch"),sort_keys=True))
+            pool._adafloor_profile_enabled=False
         rollout.model_runner._mode1_forward_audit = None
 
 
@@ -343,6 +382,10 @@ def _rollout_stage_timer(stage: str):
         "on",
     )
     start = time.time()
+    profiling=os.getenv("VLLM_ROLLOUT_RESOURCE_PROFILE","0")=="1"
+    if profiling:
+        print("RESOURCE_PHASE_EVENT "+json.dumps(dict(stage=stage,event="begin",time=start,
+            rank=int(os.getenv("RANK","-1")),step=int(os.getenv("VLLM_ROLLOUT_MEMORY_AUDIT_STEP","-1")))),flush=True)
     try:
         yield
     finally:
@@ -350,6 +393,10 @@ def _rollout_stage_timer(stage: str):
         _ROLLOUT_STAGE_TIMING_BUFFER[stage] = _ROLLOUT_STAGE_TIMING_BUFFER.get(stage, 0.0) + duration
         if enabled:
             logger.warning("rollout_stage_timing stage=%s duration_s=%.6f", stage, duration)
+        if profiling:
+            print("RESOURCE_PHASE_EVENT "+json.dumps(dict(stage=stage,event="end",time=time.time(),
+                duration_s=duration,rank=int(os.getenv("RANK","-1")),
+                step=int(os.getenv("VLLM_ROLLOUT_MEMORY_AUDIT_STEP","-1")))),flush=True)
 
 
 def _rollout_memory_probe(stage: str) -> None:
@@ -947,6 +994,9 @@ class vLLMRollout(BaseRollout):
             tensor_parallel_size=tensor_parallel_size,
             distributed_executor_backend="external_launcher",
             worker_cls=(
+                "vllm_ascend.worker.availability_experiment.NPUWorker"
+                if os.getenv("ADAFLOOR_EXPERT_AVAILABILITY_STUDY") == "1"
+                else
                 "vllm_ascend.worker.worker_v1.NPUWorker"
                 if elastic_shrink_enabled or legacy_runtime_enabled
                 else "auto"
@@ -1067,6 +1117,11 @@ class vLLMRollout(BaseRollout):
 
     def prepare_mode1_step(self, meta_info: dict) -> None:
         """Plan storage BEFORE native wake, not after graph capture/generate."""
+        if (os.environ.get("VLLM_ROLLOUT_MEMORY_OWNERSHIP_LOG", "0") == "1"
+                or os.environ.get("VLLM_ROLLOUT_RESOURCE_PROFILE", "0") == "1"):
+            os.environ["VLLM_ROLLOUT_MEMORY_AUDIT_STEP"] = str(meta_info.get("global_steps", -1))
+        if os.environ.get("VLLM_ROLLOUT_RESOURCE_PROFILE", "0") == "1":
+            self.model_runner._resource_workspace_peak_bytes=0
         if not _env_flag("VLLM_ASCEND_MODE1_ADAPTIVE_KV_RESIZE"):
             return
         if self.manual_free_cache_engine or self.sleep_level != 2:
@@ -1142,6 +1197,17 @@ class vLLMRollout(BaseRollout):
             response_mask: | 1, 1, 1, ..., 1, 1 | 0, 0, .., 0, 0 | 1, 1, 1, ..., 1, 1 | 0, 0, ..., 0|
         """
         _sync_shrink_aware_env_from_meta(prompts.meta_info)
+        if os.environ.get("VLLM_BASELINE_DUMMY_TAIL_AUDIT", "0") == "1":
+            import json as _tail_json
+            import time as _tail_time
+            from vllm.distributed.parallel_state import get_dp_group, get_ep_group
+            step = int(prompts.meta_info.get("global_steps", -1))
+            os.environ["VLLM_BASELINE_DUMMY_TAIL_STEP"] = str(step)
+            logger.warning("BASELINE_COMPOSITION_BATCH %s", _tail_json.dumps({
+                "step": step, "rank": int(torch.distributed.get_rank()),
+                "time": _tail_time.time(), "dp_ranks": list(get_dp_group().ranks),
+                "ep_ranks": list(get_ep_group().ranks),
+            }, sort_keys=True))
         # The hybrid worker enters rollout mode before the trainer metadata is
         # attached. AdaFloor enables the elastic MoE/HCCL graph boundary from
         # that metadata, so an init-time graph captured before this point has
@@ -1309,7 +1375,8 @@ class vLLMRollout(BaseRollout):
         # A guarded mode1 step can legitimately use the global16384 limit,
         # so the trainer need not add a short-cap override. Still audit its
         # actual sampling bound; absence of an override is not missing proof.
-        if response_cap is not None or tail_validate_caps or planned_cap_present:
+        if (response_cap is not None or tail_validate_caps or planned_cap_present
+                or os.getenv("VLLM_ROLLOUT_CAP_AUDIT", "0") == "1"):
             cap_rank = (torch.distributed.get_rank()
                         if torch.distributed.is_initialized()
                         else int(os.getenv("RANK", "-1")))
@@ -1413,13 +1480,31 @@ class vLLMRollout(BaseRollout):
                     actual_capture_sizes=self.model_runner.compilation_config.cudagraph_capture_sizes,
                     actual_response_cap=self.sampling_params.max_tokens,
                     logger=logger)
-            with _mode1_runtime_audit(self, prompts.meta_info), _maybe_profile_rollout_generate() as prof:
-                outputs = self.inference_engine.generate(
-                    prompts=vllm_inputs,  # because we have already convert it to prompt token id
-                    sampling_params=sampling_params,
-                    lora_request=lora_requests,
-                    use_tqdm=use_tqdm,
-                )
+            limit_ctx = contextlib.nullcontext()
+            cap = prompts.meta_info.get("rollpacker_max_num_seqs")
+            if cap is not None or os.getenv("VERL_ROLLPACKER_TAIL_BATCHING") == "1":
+                from verl.utils.rollpacker_tail_batching import scheduler_limit
+                limit_ctx = scheduler_limit(self.inference_engine, int(cap) if cap is not None else 32)
+            with limit_ctx, _mode1_runtime_audit(self, prompts.meta_info), _maybe_profile_rollout_generate() as prof:
+                if prompts.meta_info.get("rollpacker_round") == "short":
+                    from verl.utils.rollpacker_tail_batching import generate_short
+
+                    if lora_requests or self.config.calculate_log_probs or is_validate:
+                        raise RuntimeError("unsupported RollPacker study rollout configuration")
+                    outputs, kept, audit = generate_short(
+                        self.inference_engine, vllm_inputs, sampling_params,
+                        non_tensor_batch.pop("rollpacker_candidate"))
+                    non_tensor_batch["rollpacker_keep"] = np.asarray(kept, dtype=bool)
+                    logger.warning("ROLLPACKER_SHORT %s", json.dumps(dict(
+                        audit, step=int(prompts.meta_info["global_steps"]),
+                        rank=int(torch.distributed.get_rank())), sort_keys=True))
+                else:
+                    outputs = self.inference_engine.generate(
+                        prompts=vllm_inputs,  # because we have already convert it to prompt token id
+                        sampling_params=sampling_params,
+                        lora_request=lora_requests,
+                        use_tqdm=use_tqdm,
+                    )
                 if prof is not None:
                     prof.step()
 
@@ -1442,6 +1527,8 @@ class vLLMRollout(BaseRollout):
             finish_reason_counts: dict[str, int] = {}
             stop_reason_counts: dict[str, int] = {}
             raw_response_lengths = []
+            study_raw_hashes = []
+            study_raw_token_ids = []
             finish_reasons = []
             stop_reasons = []
             has_eos_flags = []
@@ -1471,6 +1558,11 @@ class vLLMRollout(BaseRollout):
                 for sample_id in range(len(output.outputs)):
                     sample_output = output.outputs[sample_id]
                     response_ids = sample_output.token_ids
+                    if os.getenv("ADAFLOOR_EXPERT_AVAILABILITY_STUDY") == "1":
+                        import hashlib
+                        study_raw_hashes.append(hashlib.sha256(
+                            json.dumps(list(response_ids),separators=(",",":")).encode()).hexdigest())
+                        study_raw_token_ids.append(list(response_ids))
                     response.append(response_ids)
                     request_ids.append(req_id)
                     rollout_ranks.append(local_rank)
@@ -1574,6 +1666,16 @@ class vLLMRollout(BaseRollout):
                 non_tensor_batch["vllm_finish_reason"] = np.array(finish_reasons, dtype=object)
                 non_tensor_batch["vllm_stop_reason"] = np.array(stop_reasons, dtype=object)
                 non_tensor_batch["vllm_has_eos"] = np.array(has_eos_flags, dtype=np.bool_)
+            if os.getenv("ADAFLOOR_EXPERT_AVAILABILITY_STUDY") == "1":
+                from verl.utils.rollout_seeding import prompt_token_hash
+                if len(study_raw_hashes)!=num_responses:
+                    raise RuntimeError("Incomplete expert-study raw-token hash coverage")
+                non_tensor_batch["vllm_raw_response_sha256"] = np.asarray(study_raw_hashes,dtype=object)
+                raw_token_array=np.empty(num_responses,dtype=object)
+                raw_token_array[:]=study_raw_token_ids
+                non_tensor_batch["vllm_raw_response_token_ids"] = raw_token_array
+                non_tensor_batch["rollout_prompt_hash"] = np.asarray(
+                    [prompt_token_hash(x["prompt_token_ids"]) for x in vllm_inputs],dtype=object)
 
         response_length = response.size(1)
         delta_position_id = torch.arange(1, response_length + 1, device=position_ids.device)

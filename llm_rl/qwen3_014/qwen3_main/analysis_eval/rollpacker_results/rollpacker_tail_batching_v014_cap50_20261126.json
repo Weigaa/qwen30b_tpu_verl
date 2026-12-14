@@ -1,0 +1,171 @@
+{
+  "seeds": [
+    0,
+    2,
+    3
+  ],
+  "complete": true,
+  "by_seed": {
+    "0": {
+      "vanilla": {
+        "tokens_s": 3735.6435054829294,
+        "rollout_s_per_epoch": 4128.611570499999,
+        "reward": 0.8304687500000001,
+        "efficiency": [
+          233.4777190926831,
+          233.4777190926831
+        ]
+      },
+      "lengthsort_guard": {
+        "tokens_s": 5181.632502109095,
+        "rollout_s_per_epoch": 2971.0797695,
+        "reward": 0.8328125,
+        "efficiency": [
+          323.85203138181856,
+          323.85203138181856
+        ]
+      },
+      "planned_f4": {
+        "tokens_s": 5679.314310261185,
+        "rollout_s_per_epoch": 2699.2573685,
+        "reward": 0.8341796875,
+        "efficiency": [
+          381.447241133896,
+          382.20806878970194
+        ]
+      },
+      "rollpacker_tail_batching": {
+        "tokens_s": 4030.4810707315037,
+        "rollout_s_per_epoch": 3645.1434065,
+        "reward": 0.8328125,
+        "efficiency": [
+          251.90506692071898,
+          251.90506692071898
+        ]
+      }
+    },
+    "2": {
+      "vanilla": {
+        "tokens_s": 3724.5473977030592,
+        "rollout_s_per_epoch": 4148.5033885,
+        "reward": 0.8355468749999999,
+        "efficiency": [
+          232.7842123564412,
+          232.7842123564412
+        ]
+      },
+      "lengthsort_guard": {
+        "tokens_s": 5267.315250068521,
+        "rollout_s_per_epoch": 2919.0413465,
+        "reward": 0.834765625,
+        "efficiency": [
+          329.20720312928256,
+          329.20720312928256
+        ]
+      },
+      "planned_f4": {
+        "tokens_s": 5621.59408538233,
+        "rollout_s_per_epoch": 2733.565296,
+        "reward": 0.8374999999999999,
+        "efficiency": [
+          381.6447597738513,
+          382.40453576201475
+        ]
+      },
+      "rollpacker_tail_batching": {
+        "tokens_s": 4084.574340093205,
+        "rollout_s_per_epoch": 3616.2755945,
+        "reward": 0.834765625,
+        "efficiency": [
+          255.28589625582532,
+          255.28589625582532
+        ]
+      }
+    },
+    "3": {
+      "vanilla": {
+        "tokens_s": 3673.7278441626822,
+        "rollout_s_per_epoch": 4179.5458595,
+        "reward": 0.8337890625,
+        "efficiency": [
+          229.60799026016758,
+          229.60799026016758
+        ]
+      },
+      "lengthsort_guard": {
+        "tokens_s": 5215.042098663399,
+        "rollout_s_per_epoch": 2936.8050555,
+        "reward": 0.83203125,
+        "efficiency": [
+          325.94013116646244,
+          325.94013116646244
+        ]
+      },
+      "planned_f4": {
+        "tokens_s": 5705.135455879406,
+        "rollout_s_per_epoch": 2697.3420910000004,
+        "reward": 0.83203125,
+        "efficiency": [
+          386.7056574881203,
+          387.4846354731754
+        ]
+      },
+      "rollpacker_tail_batching": {
+        "tokens_s": 4028.397675207526,
+        "rollout_s_per_epoch": 3637.5238200000003,
+        "reward": 0.8349609375,
+        "efficiency": [
+          251.77485470047037,
+          251.77485470047037
+        ]
+      }
+    }
+  },
+  "aggregate": {
+    "vanilla": {
+      "tokens_s": 3711.3062491162236,
+      "rollout_s_per_epoch": 4152.220272833333,
+      "reward": 0.8332682291666667,
+      "efficiency": [
+        231.95664056976395,
+        231.95664056976395
+      ]
+    },
+    "lengthsort_guard": {
+      "tokens_s": 5221.329950280338,
+      "rollout_s_per_epoch": 2942.3087238333333,
+      "reward": 0.8332031249999999,
+      "efficiency": [
+        326.3331218925212,
+        326.3331218925212
+      ]
+    },
+    "planned_f4": {
+      "tokens_s": 5668.681283840974,
+      "rollout_s_per_epoch": 2710.0549185000004,
+      "reward": 0.8345703125,
+      "efficiency": [
+        383.2658861319559,
+        384.0324133416307
+      ]
+    },
+    "rollpacker_tail_batching": {
+      "tokens_s": 4047.8176953440784,
+      "rollout_s_per_epoch": 3632.9809403333334,
+      "reward": 0.8341796874999999,
+      "efficiency": [
+        252.9886059590049,
+        252.9886059590049
+      ]
+    }
+  },
+  "planned_f4_relative_to_rollpacker": {
+    "rollout_throughput_gain_pct": 40.04289991521264,
+    "rollout_walltime_reduction_pct": 25.40409754389332,
+    "resource_efficiency_gain_pct": [
+      51.49531524517019,
+      51.7983040721844
+    ],
+    "reward_delta_percentage_points": 0.03906250000000888
+  }
+}

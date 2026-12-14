@@ -69,8 +69,8 @@ def test_capacity_pool_reentry_does_not_remap_retired_other_capacity():
 
 def test_native_prepare_is_before_wake_and_no_manual_offload():
     worker = (ROOT / "verl/workers/megatron_workers.py").read_text()
-    start = worker.index('with simple_timer("rollout_mode_before_generate"')
-    region = worker[start:worker.index('with simple_timer("generate_sequences"', start)]
+    start = worker.index('simple_timer("rollout_mode_before_generate"')
+    region = worker[start:worker.index('simple_timer("generate_sequences"', start)]
     assert region.index("prepare_step(prompts.meta_info)") < region.index("self.rollout_mode()")
     storage = (ROOT / "vllm_ascend/worker/mode1_step_storage.py").read_text()
     assert "offload_model_weights" not in storage

@@ -117,6 +117,10 @@ def _rollout_phase_memory_log(stage: str, rank: int | None = None) -> None:
         device.max_memory_allocated() / (1024**3),
         device.max_memory_reserved() / (1024**3),
     )
+    if os.getenv("VLLM_ROLLOUT_MEMORY_OWNERSHIP_LOG", "0") == "1":
+        from verl.utils.npu_memory_audit import log_npu_memory_ownership
+        # Metadata only. In particular, never dereference weights after sleep.
+        log_npu_memory_ownership(stage)
 
 MindSpeedPatchesManager.patches_info['torch.compile'].remove_patch()
 TRUE_COMPILE = torch.compile
@@ -897,6 +901,10 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
         self.gen_random_states = get_torch_device().get_rng_state()
         get_torch_device().set_rng_state(self.torch_random_states)
 
+        if os.getenv("ADAFLOOR_EXPERT_AVAILABILITY_STUDY") == "1":
+            self.rollout.inference_engine.llm_engine.engine_core.collective_rpc(
+                "mark_availability_local_release")
+
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @GPUMemoryLogger(role="update_actor", logger=logger)
     @DistProfiler.annotate(color="red")
@@ -966,14 +974,16 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
             except RuntimeError:
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
-            with simple_timer("rollout_mode_before_generate", rollout_mode_timing):
+            from verl.utils.resource_events import resource_phase
+            with resource_phase("actor_to_rollout",self.rank,prompts.meta_info.get("global_steps",-1)), simple_timer("rollout_mode_before_generate", rollout_mode_timing):
                 prepare_step = getattr(self.rollout, "prepare_mode1_step", None)
                 if callable(prepare_step):
                     prepare_step(prompts.meta_info)
                 loop.run_until_complete(self.rollout_mode())
             log_gpu_memory_usage("After switch to rollout mode", logger=logger)
 
-        with simple_timer("generate_sequences", timing_generate):
+        from verl.utils.resource_events import resource_phase
+        with resource_phase("generation",self.rank,prompts.meta_info.get("global_steps",-1)), simple_timer("generate_sequences", timing_generate):
             output = self.rollout.generate_sequences(prompts=prompts)
         rollout_stage_timing = None
 
@@ -986,8 +996,19 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
             elastic_rollout_scaled = bool(getattr(llm_engine, "elastic_ep_scaled_once", False))
 
         if self._is_actor:
-            loop.run_until_complete(self.trainer_mode())
+            with resource_phase("local_release",self.rank,prompts.meta_info.get("global_steps",-1)):
+                loop.run_until_complete(self.trainer_mode())
             log_gpu_memory_usage("After switch to trainer mode", logger=logger)
+            if os.getenv("HIERARCHICAL_DP2_EP8", "0") == "1":
+                import json as _json
+                import time as _time
+                logger.warning("COMPOSITION_RANK_RELEASE_READY %s", _json.dumps({
+                    "step": int(prompts.meta_info.get("global_steps", -1)),
+                    "rank": int(torch.distributed.get_rank()),
+                    "time": _time.time(),
+                    "worker": int(torch.distributed.get_rank()) // 8,
+                    "native_release_complete": True,
+                }, sort_keys=True))
 
         if self._is_actor and elastic_shrink_enabled and elastic_rollout_scaled:
             logger.info(

@@ -1,5 +1,7 @@
 """Opt-in source-to-execution audit for unquantized Qwen MoE reloads."""
 import re
+import hashlib
+import os
 
 import torch
 
@@ -8,9 +10,24 @@ class MoEWeightValueAudit:
     def __init__(self, model):
         self.experts = model.model.layers[0].mlp.experts
         self.expected = {}
+        self._availability_layers=model.model.layers
+        self._availability_layer_samples={}
 
     def capture(self, weights):
         for name, value in weights:
+            if os.getenv("ADAFLOOR_EXPERT_AVAILABILITY_STUDY") == "1":
+                all_match=re.fullmatch(
+                    r"model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight",name)
+                if all_match:
+                    layer_id,expert=int(all_match[1]),int(all_match[2])
+                    owner=self._availability_layers[layer_id].mlp.experts
+                    if owner._map_global_expert_id_to_local_expert_id(expert)>=0:
+                        flat=value.detach().reshape(-1)
+                        indices=torch.tensor([i*(flat.numel()-1)//31 for i in range(32)],
+                                             device=flat.device,dtype=torch.long)
+                        sample=flat.index_select(0,indices).cpu().contiguous()
+                        digest=hashlib.sha256(sample.view(torch.uint8).numpy().tobytes()).hexdigest()
+                        self._availability_layer_samples.setdefault(layer_id,{})[(expert,all_match[3])]=(digest,tuple(value.shape))
             match = re.fullmatch(
                 r"model\.layers\.0\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight",
                 name)
@@ -85,6 +102,22 @@ class MoEWeightValueAudit:
         report = {"stage": stage, "ep_rank": self.experts.ep_rank,
                   "checked": len(self.expected), "failed": len(failures),
                   "details": failures[:3]}
+        source_digest = hashlib.sha256()
+        per_expert_digests = {}
+        for key, value in sorted(self.expected.items()):
+            source_digest.update(str(key).encode())
+            raw = value.contiguous().view(torch.uint8).numpy().tobytes()
+            source_digest.update(raw)
+            if os.getenv("ADAFLOOR_EXPERT_AVAILABILITY_STUDY") == "1":
+                per_expert_digests[key] = (hashlib.sha256(raw).hexdigest(), tuple(value.shape))
+        if per_expert_digests:
+            # Keep only small current-source descriptors. The rollout loader
+            # deletes the audit object/CPU matrices after this check, before
+            # a shrink diagnostic can examine the execution layout.
+            self.experts._availability_checkpoint_digests = per_expert_digests
+            for layer_id,samples in self._availability_layer_samples.items():
+                self._availability_layers[layer_id].mlp.experts._availability_checkpoint_samples=samples
+        report["source_weight_sha256"] = source_digest.hexdigest()
         print(f"MOE_WEIGHT_VALUE_AUDIT {report}", flush=True)
         if failures:
             raise RuntimeError(f"MoE weight value audit failed: {report}")

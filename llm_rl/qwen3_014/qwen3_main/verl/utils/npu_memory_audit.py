@@ -1,16 +1,40 @@
 """Opt-in, metadata-only accounting; never read sleeping tensor contents."""
 import json
 import os
+import sys
+import time
 from collections import defaultdict
 
 import torch
+
+
+def _graph_pool_metadata():
+    """Read already-existing Python handles without creating a graph or pool."""
+    module = sys.modules.get("vllm_ascend.compilation.acl_graph")
+    if module is None:
+        return []
+    rows = []
+    for wrapper in list(getattr(module, "_ACL_GRAPH_WRAPPERS", ())):
+        entries = list(wrapper.concrete_aclgraph_entries.values())
+        rows.append(dict(wrapper_identity=id(wrapper),
+            pool_identity=repr(wrapper.graph_pool),
+            cached_entries=len(entries),
+            live_graph_objects=sum(entry.aclgraph is not None for entry in entries)))
+    return rows
+
+
+def _active_graph_world_ranks():
+    module = sys.modules.get("vllm.distributed.parallel_state")
+    group = getattr(module, "_DP", None) if module is not None else None
+    return list(group.ranks) if group is not None else None
 
 
 def log_npu_memory_ownership(stage, model=None):
     if os.getenv("VLLM_ROLLOUT_MEMORY_OWNERSHIP_LOG", "0") != "1":
         return
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-    if rank not in (0, 4, 7):
+    ranks = os.getenv("VLLM_ROLLOUT_MEMORY_AUDIT_RANKS", "0,4,7")
+    if ranks != "all" and rank not in tuple(int(v) for v in ranks.split(",")):
         return
     from vllm_ascend.device_allocator.camem import CaMemAllocator
     allocator = CaMemAllocator.get_instance()
@@ -40,5 +64,14 @@ def log_npu_memory_ownership(stage, model=None):
                                    storage_bytes=param.untyped_storage().nbytes()))
     print("NPU_MEMORY_OWNERSHIP " + json.dumps(dict(
         stage=stage, rank=rank, hccl_buffer_mib=os.getenv("HCCL_BUFFSIZE"),
-        physical_free=torch.npu.mem_get_info()[0],
-        tags=dict(tags), expert_weight_layouts=sample)), flush=True)
+        step=int(os.getenv("VLLM_ROLLOUT_MEMORY_AUDIT_STEP", "-1")),
+        planned_floor=os.getenv("VLLM_ASCEND_MODE1_PARITY_CURRENT_FLOOR"),
+        planned_kv_tokens=os.getenv("VLLM_ASCEND_MODE1_PARITY_CURRENT_KV_TOKENS"),
+        active_graph_world_ranks=_active_graph_world_ranks(),
+        time=time.time(),pid=os.getpid(),physical_free=torch.npu.mem_get_info()[0],
+        physical_total=torch.npu.mem_get_info()[1],
+        allocated=torch.npu.memory_allocated(),reserved=torch.npu.memory_reserved(),
+        max_allocated=torch.npu.max_memory_allocated(),max_reserved=torch.npu.max_memory_reserved(),
+        tags=dict(tags), expert_weight_layouts=sample,
+        graph_pools=_graph_pool_metadata(),
+        graph_pool_scope="Python graph/pool handles only. Physical reclamation is assessed separately using physical_free.")), flush=True)

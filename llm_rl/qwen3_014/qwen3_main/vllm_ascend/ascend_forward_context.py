@@ -196,6 +196,10 @@ def set_ascend_forward_context(
         if has_layer_idx(model_instance):
             forward_context.layer_idx = model_instance.model.start_layer
         forward_context.prefetch_stream = prefetch_stream
+        if (moe_prefetch_stream is None
+                and os.getenv("ADAFLOOR_EXPERT_AVAILABILITY_STUDY") == "1"):
+            moe_prefetch_stream = getattr(model_instance,
+                                         "_availability_moe_prefetch_stream", None)
         forward_context.moe_prefetch_stream = moe_prefetch_stream
         forward_context.moe_double_buffer_manager = None
 
@@ -214,6 +218,10 @@ def set_ascend_forward_context(
         forward_context.prefetch_mlp_enabled = prefetch_mlp_enabled
         forward_context.model_instance = model_instance
         forward_context.is_draft_model = is_draft_model
+        if os.getenv("ADAFLOOR_EXPERT_AVAILABILITY_STUDY") == "1":
+            forward_context.availability_live_decode = (
+                not with_prefill and num_actual_tokens is not None
+                and num_actual_tokens > 0)
 
         if num_tokens is None and attn_metadata is not None:
             num_tokens = attn_metadata.num_actual_tokens

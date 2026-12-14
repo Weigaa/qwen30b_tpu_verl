@@ -1110,6 +1110,13 @@ class NPUWorker(WorkerBase):
         group_ranks = all_ranks.unbind(0)
         return [x.tolist() for x in group_ranks]
 
+    def _original_local_elastic_group_ranks(self, world_size: int) -> list[int]:
+        current_rank = int(torch.distributed.get_rank())
+        for ranks in self._build_original_ep_group_ranks(world_size):
+            if current_rank in ranks:
+                return list(map(int, ranks))
+        raise RuntimeError(f"Rank {current_rank} missing from original EP groups")
+
     def _refresh_elastic_parallel_state(self,
                                         active_ranks: list[int],
                                         world_group,
@@ -1118,7 +1125,8 @@ class NPUWorker(WorkerBase):
 
         current_rank = torch.distributed.get_rank()
         is_active_rank = current_rank in active_ranks
-        restoring_full_world = len(active_ranks) == torch.distributed.get_world_size()
+        restoring_full_world = (sorted(active_ranks) ==
+            self._original_local_elastic_group_ranks(torch.distributed.get_world_size()))
         model_runner = getattr(self, "model_runner", None)
         if model_runner is not None and is_active_rank:
             new_dp_group = get_dp_group()
@@ -1502,7 +1510,7 @@ class NPUWorker(WorkerBase):
         previous_active_ranks = getattr(self, "_elastic_current_active_ranks",
                                         None)
         if not previous_active_ranks:
-            return list(range(world_size))
+            return self._original_local_elastic_group_ranks(world_size)
         return sorted(set(previous_active_ranks))
 
     def _get_shrink_source_group_state(self, world_group):
@@ -2748,6 +2756,8 @@ class NPUWorker(WorkerBase):
         the same new_group creation order so a later full-world restore can
         rebuild the original 16-rank groups without Gloo store key mismatch.
         """
+        if os.getenv("VLLM_ASCEND_ELASTIC_LOCAL_GROUP_CREATION", "0") == "1":
+            return
         group_kind = self._normalize_elastic_parallel_group_kind(group_name)
         unseen_group_ranks = []
         seen_signatures = self._get_seen_elastic_parallel_group_signatures()
@@ -2785,6 +2795,8 @@ class NPUWorker(WorkerBase):
 
     def _reconcile_group_creation_sequence_before_restore(
             self, world_group, backend: str) -> None:
+        if os.getenv("VLLM_ASCEND_ELASTIC_LOCAL_GROUP_CREATION", "0") == "1":
+            return
         world_size = int(world_group.world_size)
         local_active_ranks = self._get_previous_active_ranks_for_shrink(world_size)
         local_stage_tensor = torch.full((world_size + 1, ),
@@ -2899,10 +2911,15 @@ class NPUWorker(WorkerBase):
                     self.rank, attr_name, group_name, local_group_ranks)
                 return
 
+        local_creation = os.getenv("VLLM_ASCEND_ELASTIC_LOCAL_GROUP_CREATION", "0") == "1"
+        if local_creation:
+            group_ranks = [list(local_group_ranks)]
+            group_name = group_name + "_elastic_" + "_".join(map(str, local_group_ranks))
         setattr(
             state_module, attr_name,
             init_model_parallel_group(group_ranks, world_group.local_rank,
-                                      backend, group_name=group_name))
+                                      backend, group_name=group_name,
+                                      use_local_synchronization=local_creation))
         if local_group_ranks:
             if should_cache_group:
                 cached_groups = self._get_cached_elastic_parallel_groups()
@@ -3282,13 +3299,13 @@ class NPUWorker(WorkerBase):
 
         refresh_start_t = time.perf_counter()
         with set_current_vllm_config(self.vllm_config):
-            self._refresh_elastic_parallel_state(list(range(world_size)),
+            self._refresh_elastic_parallel_state(self._original_local_elastic_group_ranks(world_size),
                                                  world_group)
         refresh_ms = (time.perf_counter() - refresh_start_t) * 1000.0
         self.elastic_parallel_detached = False
-        self._elastic_current_active_ranks = list(range(world_size))
+        self._elastic_current_active_ranks = self._original_local_elastic_group_ranks(world_size)
         self._drop_stale_cached_elastic_parallel_groups(
-            tuple(range(world_size)))
+            tuple(self._elastic_current_active_ranks))
         if (self._elastic_aclgraph_enabled()
                 and os.environ.get(
                     "VLLM_ASCEND_ELASTIC_ACLGRAPH_DYNAMIC_DISABLE", "0"

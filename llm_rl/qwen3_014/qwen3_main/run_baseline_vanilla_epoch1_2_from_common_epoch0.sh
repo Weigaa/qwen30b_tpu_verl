@@ -36,6 +36,7 @@ DATASET_FRACTION="${FAIR_DATASET_FRACTION:-0.005}"
 KV_TOKENS_PER_RANK="${VANILLA_KV_TOKENS_PER_RANK:-380800}"
 KV_BLOCK_SIZE="${VLLM_KV_BLOCK_SIZE:-128}"
 START_EPOCH="${DYNAMIC_START_EPOCH:-1}"
+COLD_START="${ROLLPACKER_COLD_START:-0}"
 TOTAL_EPOCHS="${DYNAMIC_TOTAL_EPOCHS:-3}"
 STEPS_PER_EPOCH="${DYNAMIC_TRAIN_STEPS:-5}"
 TRAIN_BATCH_SIZE_EFFECTIVE="${FAIR_TRAIN_BATCH_SIZE:-32}"
@@ -48,7 +49,7 @@ if [[ ! "$CHECKPOINT_MODEL_DIR_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
     exit 2
 fi
 if ! [[ "$START_EPOCH" =~ ^[0-9]+$ && "$TOTAL_EPOCHS" =~ ^[0-9]+$ ]] \
-   || (( START_EPOCH < 1 || TOTAL_EPOCHS <= START_EPOCH )); then
+   || (( TOTAL_EPOCHS <= START_EPOCH )); then
     echo "invalid Vanilla epoch interval: start=$START_EPOCH total=$TOTAL_EPOCHS" >&2
     exit 2
 fi
@@ -66,19 +67,29 @@ if ! [[ "$ACLGRAPH_BUCKET_COUNT" =~ ^[0-9]+$ ]] \
 fi
 MAX_BATCHED_TOKENS_EFFECTIVE=$((1024 + MAX_RESPONSE_LENGTH_EFFECTIVE))
 
-if [[ ! -f "$COMMON_EPOCH0_ROOT/DO_NOT_DELETE_COMMON_EPOCH0_CHECKPOINT" \
-      || ! -f "$REUSE_ENV" ]]; then
-    echo "common epoch0 is not complete: $COMMON_EPOCH0_ROOT" >&2
+resume_ckpt=""
+if [[ "$COLD_START" == 1 ]]; then
+    if [[ "$START_EPOCH:$TOTAL_EPOCHS:$STEPS_PER_EPOCH:$ACLGRAPH_BUCKET_COUNT:${VERL_ROLLPACKER_TAIL_BATCHING:-0}" != 0:3:5:8:1 ]]; then
+        echo "cold start requires 0..2, five steps, K8 and RollPacker" >&2
+        exit 2
+    fi
+elif (( START_EPOCH < 1 )); then
+    echo "starting from epoch 0 requires an explicit cold start" >&2
     exit 2
-fi
-
-# shellcheck disable=SC1090
-source "$REUSE_ENV"
-resume_ckpt="${BASELINE_INITIAL_RESUME_CKPT:-}"
-if [[ -z "$resume_ckpt" || ! -d "$resume_ckpt/actor" \
-      || ! -f "$resume_ckpt/.PRESERVE_COMMON_EPOCH0" ]]; then
-    echo "invalid preserved common epoch0 checkpoint: ${resume_ckpt:-<unset>}" >&2
-    exit 2
+else
+    if [[ ! -f "$COMMON_EPOCH0_ROOT/DO_NOT_DELETE_COMMON_EPOCH0_CHECKPOINT" \
+          || ! -f "$REUSE_ENV" ]]; then
+        echo "common epoch0 is not complete: $COMMON_EPOCH0_ROOT" >&2
+        exit 2
+    fi
+    # shellcheck disable=SC1090
+    source "$REUSE_ENV"
+    resume_ckpt="${BASELINE_INITIAL_RESUME_CKPT:-}"
+    if [[ -z "$resume_ckpt" || ! -d "$resume_ckpt/actor" \
+          || ! -f "$resume_ckpt/.PRESERVE_COMMON_EPOCH0" ]]; then
+        echo "invalid preserved common epoch0 checkpoint: ${resume_ckpt:-<unset>}" >&2
+        exit 2
+    fi
 fi
 if [[ -e "$RUN_ROOT" ]]; then
     echo "refusing to overwrite fair Vanilla output: $RUN_ROOT" >&2
@@ -113,20 +124,50 @@ validate_epoch() {
 }
 
 mkdir -p "$OUTPUT_ROOT"
-echo "[fair Vanilla] common_epoch0=$COMMON_EPOCH0_ROOT"
-echo "[fair Vanilla] initial_checkpoint=$resume_ckpt"
+if [[ "$COLD_START" == 1 ]]; then
+    echo "[fair Vanilla] cold initial_model=$DISTCP_PATH; no common checkpoint or history used"
+else
+    echo "[fair Vanilla] common_epoch0=$COMMON_EPOCH0_ROOT"
+    echo "[fair Vanilla] initial_checkpoint=$resume_ckpt"
+fi
 echo "[fair Vanilla] output=$RUN_ROOT epochs=${START_EPOCH}..$((TOTAL_EPOCHS - 1)) steps=$STEPS_PER_EPOCH"
 echo "[fair Vanilla] gpu_memory_utilization=0.9 kv_tokens_per_rank=$KV_TOKENS_PER_RANK blocks=$KV_BLOCKS"
 
 baseline_dirs="$COMMON_EPOCH0_ROOT/epoch_000_mode0_probe"
+[[ "$COLD_START" != 1 ]] || baseline_dirs=""
 
 for (( epoch = START_EPOCH; epoch < TOTAL_EPOCHS; epoch++ )); do
     epoch_tag=$(printf '%03d' "$epoch")
     epoch_dir="$RUN_ROOT/epoch_${epoch_tag}_mode0_vanilla"
     echo "[fair Vanilla] epoch=$epoch resume=$resume_ckpt output=$epoch_dir"
 
+    epoch_save=1
+    epoch_save_args=()
+    if [[ "${VERL_ROLLPACKER_TAIL_BATCHING:-0}" == 1 ]]; then
+        if (( epoch + 1 == TOTAL_EPOCHS )); then
+            # This experiment consumes epoch 1's checkpoint but not epoch 2's.
+            epoch_save=0
+            epoch_save_args=(trainer.save_freq=-1)
+        else
+            epoch_save_args=("trainer.save_freq=$STEPS_PER_EPOCH")
+        fi
+    fi
+    if [[ "${COLD_CONTROLS_NO_FINAL_CHECKPOINT:-0}" == 1 ]]; then
+        if (( epoch + 1 == TOTAL_EPOCHS )); then
+            epoch_save=0
+            epoch_save_args=(trainer.save_freq=-1)
+        else
+            epoch_save_args=("trainer.save_freq=$STEPS_PER_EPOCH")
+        fi
+    fi
+
     graph_bucket_args=()
-    if (( ACLGRAPH_BUCKET_COUNT > 0 )); then
+    if [[ "$COLD_START" == 1 && "$epoch" == 0 ]]; then
+        graph_bucket_args+=(
+            "++actor_rollout_ref.rollout.rollpacker_static_buckets=true"
+            "++actor_rollout_ref.rollout.aclgraph_bucket_count=$ACLGRAPH_BUCKET_COUNT"
+        )
+    elif (( ACLGRAPH_BUCKET_COUNT > 0 )); then
         bucket_plan="$epoch_dir/oracle/aclgraph_bucket_plan.json"
         baseline_args=()
         IFS=: read -r -a baseline_dir_array <<< "$baseline_dirs"
@@ -151,6 +192,14 @@ for (( epoch = START_EPOCH; epoch < TOTAL_EPOCHS; epoch++ )); do
         echo "[fair Vanilla] epoch=$epoch bucket_plan=$bucket_plan count=$ACLGRAPH_BUCKET_COUNT"
     fi
 
+    resume_args=(trainer.resume_mode=resume_path "trainer.resume_from_path=$resume_ckpt")
+    if [[ "$COLD_START" == 1 && "$epoch" == 0 ]]; then
+        resume_args=(trainer.resume_mode=disable)
+    fi
+    retire_args=()
+    if [[ "$COLD_START" == 1 && "$epoch" == 1 ]]; then
+        retire_args=('+ray_kwargs.ray_init.runtime_env.env_vars.VERL_ROLLPACKER_RETIRE_COLD_CKPT="1"')
+    fi
     env \
         -u VERL_ELASTIC_TAIL_VALIDATE_LEVEL_TOKENS \
         -u VERL_ELASTIC_TAIL_VALIDATE_LEVEL_TOKENS_BY_STEP \
@@ -173,18 +222,17 @@ for (( epoch = START_EPOCH; epoch < TOTAL_EPOCHS; epoch++ )); do
         ROLLOUT_N="$ROLLOUT_N_EFFECTIVE" \
         ROLLOUT_GPU_MEMORY_UTILIZATION=0.9 \
         MODE0_SAVE_ROLLOUT_ARTIFACTS=1 \
-        SAVE_CKPT_ENABLE=1 \
+        SAVE_CKPT_ENABLE="$epoch_save" \
         TRAINER_SAVE_FREQ="$STEPS_PER_EPOCH" \
         MAX_ACTOR_CKPT_TO_KEEP=1 \
         MAX_CRITIC_CKPT_TO_KEEP=1 \
         VERL_RESET_TRAINER_PROGRESS_AFTER_RESUME=1 \
         "$SCRIPT_DIR/run_mode0_no_shrink_baseline.sh" \
             "trainer.total_training_steps=$STEPS_PER_EPOCH" \
-            trainer.resume_mode=resume_path \
-            "trainer.resume_from_path=$resume_ckpt" \
+            "${resume_args[@]}" \
             +actor_rollout_ref.rollout.engine_kwargs.vllm.num_gpu_blocks_override="$KV_BLOCKS" \
             "${graph_bucket_args[@]}" \
-            "$@"
+            "$@" "${epoch_save_args[@]}" "${retire_args[@]}"
 
     validate_epoch "$epoch_dir"
     if (( ACLGRAPH_BUCKET_COUNT > 0 )); then
@@ -192,12 +240,21 @@ for (( epoch = START_EPOCH; epoch < TOTAL_EPOCHS; epoch++ )); do
             --baseline-dir "$epoch_dir" \
             --steps "$STEPS_PER_EPOCH" \
             --responses-per-prompt "$ROLLOUT_N_EFFECTIVE"
-        baseline_dirs="${baseline_dirs}:$epoch_dir"
+        baseline_dirs="${baseline_dirs:+${baseline_dirs}:}$epoch_dir"
     fi
-    resume_ckpt=$(find_latest_checkpoint "$epoch_dir")
-    if [[ -z "$resume_ckpt" || ! -d "$resume_ckpt/actor" ]]; then
-        echo "Vanilla epoch $epoch did not produce a resumable checkpoint" >&2
-        exit 4
+    if (( epoch_save )); then
+        resume_ckpt=$(find_latest_checkpoint "$epoch_dir")
+        if [[ -z "$resume_ckpt" || ! -d "$resume_ckpt/actor" ]]; then
+            echo "Vanilla epoch $epoch did not produce a resumable checkpoint" >&2
+            exit 4
+        fi
+        # The cold comparison also branches to Ada-P4 from this exact model.
+        # Stage it outside the trainer's measured window, before the source
+        # checkpoint is retired to make room for the epoch-1 checkpoint.
+        if [[ "$COLD_START" == 1 && "$epoch" == 0 && -n "${ROLLPACKER_COLD_BRANCH_STAGE:-}" ]]; then
+            python3 "$SCRIPT_DIR/tools/run_rollpacker_cold_comparison.py" stage-branch \
+                --source "$resume_ckpt" --destination "$ROLLPACKER_COLD_BRANCH_STAGE"
+        fi
     fi
 done
 

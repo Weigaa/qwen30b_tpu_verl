@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -1816,13 +1817,17 @@ def _write_outputs(
             rank_lengths = rank_lengths_from_prompt_assignment(
                 predicted_lengths_by_source,
                 plan.rank_to_prompt_indices,
+                prompts_per_rank=expected_prompts_per_rank,
             )
+            local_response_count = len(rank_lengths[0])
             occupancy = predicted_global_occupancy(
                 rank_lengths,
                 response_cap=int(tail_guard_cap),
+                max_local_batch_size=local_response_count,
             )
             capture_sizes, padding = optimal_capture_sizes(
-                occupancy, aclgraph_bucket_count
+                occupancy, aclgraph_bucket_count,
+                max_local_batch_size=local_response_count,
             )
             exact_lane_rounds = sum(
                 int(size) * int(rounds) for size, rounds in occupancy.items()
@@ -1835,7 +1840,7 @@ def _write_outputs(
                 ),
                 "aclgraph_predicted_global_batch_histogram": {
                     str(size): int(occupancy.get(size, 0))
-                    for size in range(1, 33)
+                    for size in range(1, local_response_count + 1)
                 },
                 "aclgraph_predicted_exact_lane_rounds": int(exact_lane_rounds),
                 "aclgraph_predicted_padding_lane_rounds": int(padding),
@@ -2385,6 +2390,21 @@ def main() -> None:
         baseline_history,
         args.length_ema_decay,
     )
+    perturbation = os.getenv("ADAFLOOR_FORECAST_PERTURBATION", "normal")
+    if perturbation != "normal":
+        from forecast_perturbation import factor, perturb
+        # Calibrate the guard above from original history, then perturb both
+        # scheduling maxima and the response profiles used for KV admission.
+        # The unmodified history is never replaced by artificial observations.
+        stats_by_input = perturb(stats_by_input, perturbation, _stats_from_lengths)
+        Path(str(args.output_plan) + ".forecast_perturbation.json").parent.mkdir(parents=True, exist_ok=True)
+        import hashlib
+        Path(str(args.output_plan) + ".forecast_perturbation.json").write_text(json.dumps(dict(
+            mode=perturbation, guard_ratio=tail_guard_ratio,
+            guard_calibrated_before_perturbation=True,
+            scaled_fields=["predicted_prompt_tail", "KV_response_length_multiset"],
+            factors={hashlib.sha256(key.encode()).hexdigest():factor(key,perturbation)
+                for key in stats_by_input}), indent=2) + "\n")
     phase_seconds["history_update"] = (
         time.perf_counter() - history_update_start
     )

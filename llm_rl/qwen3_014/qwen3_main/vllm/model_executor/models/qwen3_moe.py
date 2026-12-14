@@ -396,7 +396,10 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         moe_cls = FusedMoE
         moe_kwargs = {}
         if use_ascend_legacy_stack:
-            from vllm_ascend.ops.fused_moe_legacy import AscendFusedMoE
+            if os.getenv("ADAFLOOR_EXPERT_AVAILABILITY_STUDY") == "1":
+                from vllm_ascend.ops.availability_experiment import AscendFusedMoE
+            else:
+                from vllm_ascend.ops.fused_moe_legacy import AscendFusedMoE
 
             moe_cls = AscendFusedMoE
             moe_kwargs.update(layer_idx=extract_layer_index(prefix))

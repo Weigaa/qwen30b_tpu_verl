@@ -429,6 +429,11 @@ run_mode1_epoch() {
             child_args+=("trainer.resume_from_path=$resume_ckpt")
         fi
     fi
+    if [[ "${COLD_CONTROLS_NO_FINAL_CHECKPOINT:-0}" == 1 ]] && (( epoch + 1 == DYNAMIC_TOTAL_EPOCHS )); then
+        save_ckpt_enable=0
+        trainer_save_freq=-1
+        child_args+=(trainer.save_freq=-1)
+    fi
 
     echo "[dynamic length-aware] epoch=$epoch policy=$DYNAMIC_SHRINK_POLICY baseline_dirs=$baseline_dirs output_dir=$output_dir"
     echo "[dynamic length-aware] epoch=$epoch child_script=$child_script"
@@ -479,7 +484,7 @@ run_mode1_epoch() {
     build_offline_planning_history "$output_dir" "$train_steps"
     NEXT_ROLLOUT_DIR="$output_dir"
     NEXT_CKPT_PATH=""
-    if [[ "$DYNAMIC_ENABLE_CKPT_CHAIN" == "1" ]]; then
+    if [[ "$DYNAMIC_ENABLE_CKPT_CHAIN" == "1" && "$save_ckpt_enable" == 1 ]]; then
         NEXT_CKPT_PATH=$(find_latest_checkpoint "$output_dir" || true)
         if [[ -z "$NEXT_CKPT_PATH" ]]; then
             echo "checkpoint chaining is enabled, but no checkpoint was written under $output_dir" >&2

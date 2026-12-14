@@ -220,7 +220,7 @@ def validate_response_lengths(lengths, cap, first_pad_is_eos):
     return sum(lengths)-synthetic,synthetic
 
 
-def parse_epoch(epoch_dir, require_tailguard=False):
+def parse_epoch(epoch_dir, require_tailguard=False, *, rollpacker_short_cap=None):
     logs = [p for p in (epoch_dir/'logs').glob('*.txt') if 'rollout_output_time_s:' in p.read_text(errors='replace')]
     if len(logs) != 1:
         raise RuntimeError(f'Ambiguous trainer log: {epoch_dir}')
@@ -247,7 +247,16 @@ def parse_epoch(epoch_dir, require_tailguard=False):
     if (len(audits) != 80 or {(a['step'], a['rank']) for a in audits} != expected
             or any(not a['complete'] or a.get('full_iterations', 0) <= 0 for a in audits)):
         raise RuntimeError('Missing actual five-step/16-rank FULL graph replay evidence')
-    buckets = re.findall(r'Applied epoch-planned ACLGraph buckets: step=(\d+) count=(\d+)', text)
+    if rollpacker_short_cap is None:
+        buckets = re.findall(r'Applied epoch-planned ACLGraph buckets: step=(\d+) count=(\d+)', text)
+    else:
+        plans = re.findall(r'ROLLPACKER_BUCKETS step=(\d+) sizes=(\[[0-9, ]+\])', text)
+        applied = re.findall(r'\[Rank (\d+) \|[^\n]+Full-world step graph buckets prepared before wake: step=(\d+) sizes=(\[[0-9, ]+\]) fixed_kv=true', text)
+        if len(applied) != 80 or set(applied) != {(str(r), s, a) for s, a in plans for r in range(16)}:
+            raise RuntimeError('RollPacker graph buckets differ across ranks')
+        if any(max(json.loads(a)) != (rollpacker_short_cap if int(s) < 5 else 32) for s, a in plans):
+            raise RuntimeError('RollPacker graph buckets do not match per-round caps')
+        buckets = [(s, len(json.loads(a))) for s, a in plans]
     if sorted((int(s), int(n)) for s, n in buckets) != [(s, 8) for s in range(1, 6)]:
         raise RuntimeError('Not all five steps applied their planned K8 buckets')
     # Reuse the paper's exact release accounting, excluding duplicated timing

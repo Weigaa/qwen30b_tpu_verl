@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 import time
 from collections.abc import Callable, Mapping
 from copy import copy
@@ -495,7 +496,22 @@ class LLMEngine:
         return True
 
     def has_unfinished_requests_dp(self, has_unfinished: bool) -> bool:
-        active_global_ranks = self._get_active_dp_global_ranks(has_unfinished)
+        tail_audit = None
+        if os.environ.get("VLLM_BASELINE_DUMMY_TAIL_AUDIT", "0") == "1":
+            from vllm.v1.engine.dummy_tail_audit import audit_for
+            tail_audit = audit_for(self)
+            if tail_audit is not None:
+                tail_audit.after_local_step(has_unfinished, False)
+        progress = getattr(self, "_rollpacker_progress", None)
+        if progress is None:
+            active_global_ranks = self._get_active_dp_global_ranks(has_unfinished)
+        else:
+            # Fixed external DP/EP only. The study uses this same collective
+            # for completion masks, and may abort local requests during it.
+            active_global_ranks = progress()
+            has_unfinished = self.output_processor.has_unfinished_requests()
+        if tail_audit is not None:
+            tail_audit.after_global_step(bool(active_global_ranks))
         self.elastic_ep_runtime_active_ranks = tuple(active_global_ranks) if active_global_ranks else None
 
         if self.elastic_ep_no_dummy:

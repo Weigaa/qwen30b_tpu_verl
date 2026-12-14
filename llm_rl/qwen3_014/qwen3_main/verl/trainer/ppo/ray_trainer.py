@@ -1393,8 +1393,24 @@ class RayPPOTrainer:
         )
         next_step_profile = False
 
+        rollpacker = os.getenv("VERL_ROLLPACKER_TAIL_BATCHING", "0") == "1"
+        if rollpacker:
+            from verl.utils.rollpacker_tail_batching import (
+                CANDIDATE_RESPONSES, PROMPTS, RESPONSES, EpochCycle, graph_buckets,
+            )
+
+            if (self.async_rollout_mode or self.config.algorithm.adv_estimator != AdvantageEstimator.GRPO
+                    or int(self.config.data.train_batch_size) != PROMPTS
+                    or int(self.config.actor_rollout_ref.rollout.n) != RESPONSES
+                    or self.config.trainer.total_epochs != 1):
+                raise RuntimeError("RollPacker study requires one epoch of synchronous 32x16 GRPO per launch")
         for epoch in range(self.config.trainer.total_epochs):
-            for batch_dict in self.train_dataloader:
+            if rollpacker:
+                cycle = EpochCycle()
+                epoch_batches = cycle.rounds(self.train_dataloader, self.total_training_steps)
+            else:
+                epoch_batches = ((None, DataProto.from_single_dict(b)) for b in self.train_dataloader)
+            for round_kind, batch in epoch_batches:
                 metrics = {}
                 timing_raw = {}
 
@@ -1404,8 +1420,6 @@ class RayPPOTrainer:
                         if self.config.global_profiler.profile_continuous_steps
                         else curr_step_profile
                     )
-                batch: DataProto = DataProto.from_single_dict(batch_dict)
-
                 # add uid to batch
                 batch.non_tensor_batch["uid"] = np.array(
                     [str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object
@@ -1442,6 +1456,8 @@ class RayPPOTrainer:
                     and int(self.config.actor_rollout_ref.rollout.n) > 1
                 )
                 length_balance_order = None if data_rebalance else self._maybe_build_rollout_length_balance_order(batch)
+                if round_kind and (length_balance_order is not None or data_rebalance or graph_spread_repeats):
+                    raise RuntimeError("RollPacker must not use AdaFloor prompt placement or rank rebalancing")
                 length_balance_restore_indices = None
                 spread_repeat_restore_indices = None
                 gen_batch = self._get_gen_batch(batch)
@@ -1453,7 +1469,7 @@ class RayPPOTrainer:
                 if length_balance_order is not None:
                     gen_batch.reorder(length_balance_order)
 
-                repeat_times = int(self.config.actor_rollout_ref.rollout.n)
+                repeat_times = CANDIDATE_RESPONSES if round_kind == "short" else int(self.config.actor_rollout_ref.rollout.n)
                 if debug_rollout_generation:
                     # These ids make graph/resampler bugs visible after repeat,
                     # rollout-rank sharding, and final GRPO group restoration.
@@ -1466,6 +1482,12 @@ class RayPPOTrainer:
                     repeat_times=repeat_times,
                     interleave=not spread_repeats,
                 )
+                if round_kind:
+                    gen_batch.meta_info["rollpacker_round"] = round_kind
+                    if round_kind == "short":
+                        gen_batch.non_tensor_batch["rollpacker_candidate"] = np.arange(len(gen_batch), dtype=np.int64)
+                    _stats_logger.warning("ROLLPACKER_ROUND step=%s kind=%s prompts=%s responses=%s",
+                                          self.global_steps, round_kind, len(batch), repeat_times)
                 if os.getenv("VERL_PAIRED_REQUEST_SAMPLING_SEEDS", "0") == "1":
                     from verl.utils.rollout_seeding import build_rollout_sample_indices
                     gen_batch.non_tensor_batch["rollout_sample_index"] = build_rollout_sample_indices(
@@ -1489,8 +1511,22 @@ class RayPPOTrainer:
                     self.config.actor_rollout_ref.rollout,
                     sampler=self.train_dataloader.sampler,
                 )
-                maybe_apply_aclgraph_bucket_plan(
-                    gen_batch, self.config.actor_rollout_ref.rollout)
+                if round_kind:
+                    sizes = graph_buckets(gen_batch, self.config.actor_rollout_ref.rollout, round_kind)
+                    _stats_logger.warning("ROLLPACKER_BUCKETS step=%s sizes=%s", self.global_steps, sizes)
+                elif self.config.actor_rollout_ref.rollout.get("rollpacker_static_buckets", False):
+                    from verl.utils.rollpacker_tail_batching import STATIC_K8
+
+                    cfg = self.config.actor_rollout_ref.rollout
+                    if cfg.get("aclgraph_bucket_plan_path") or cfg.aclgraph_bucket_count != 8 or cfg.max_num_seqs != 32:
+                        raise RuntimeError("cold control requires static K8 at cap32 with no history")
+                    sizes = list(STATIC_K8[32])
+                    gen_batch.meta_info["aclgraph_capture_sizes"] = sizes
+                    _stats_logger.info("Applied epoch-planned ACLGraph buckets: step=%s count=8 sizes=%s plan=cold_static",
+                                       self.global_steps, sizes)
+                else:
+                    maybe_apply_aclgraph_bucket_plan(
+                        gen_batch, self.config.actor_rollout_ref.rollout)
                 if shrink_aware_result.enabled:
                     if self.async_rollout_mode:
                         raise RuntimeError(
@@ -1509,6 +1545,8 @@ class RayPPOTrainer:
                             f"rollout/shrink_aware_rank_{rank}_predicted_load"
                         ] = load
                 response_cap = self._maybe_compute_rollout_response_cap(gen_batch)
+                if round_kind and (shrink_aware_result.enabled or response_cap is not None):
+                    raise RuntimeError("RollPacker must not use elastic EP or AdaFloor response limits")
                 if response_cap is not None:
                     gen_batch.meta_info["response_max_tokens_cap"] = int(response_cap)
                     metrics["rollout/response_max_tokens_cap"] = int(response_cap)
@@ -1581,8 +1619,14 @@ class RayPPOTrainer:
                             batch.batch["reward_baselines"] = reward_baseline_tensor
 
                             del gen_baseline_batch, gen_baseline_output
-                    # repeat to align with repeated responses in rollout
-                    batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
+                    if round_kind == "short":
+                        keep = cycle.commit(batch, gen_batch_output.non_tensor_batch.pop("rollpacker_keep"))
+                        batch = batch.repeat(repeat_times=repeat_times, interleave=True).select_idxs(keep)
+                        gen_batch_output = gen_batch_output.select_idxs(keep)
+                        _stats_logger.warning("ROLLPACKER_COMMIT step=%s kept=%s deferred_total=%s",
+                                              self.global_steps, len(keep), len(cycle.deferred))
+                    else:
+                        batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
                     batch = batch.union(gen_batch_output)
 
                     if "response_mask" not in batch.batch.keys():
@@ -1694,6 +1738,30 @@ class RayPPOTrainer:
                         "yes",
                         "on",
                     ):
+                        if (os.getenv("HIERARCHICAL_DP2_EP8", "0") == "1"
+                                or os.getenv("VLLM_ROLLOUT_DEBUG_PERSIST_GENERATION_ONLY", "0") == "1"):
+                            # The composition probe freezes policy updates, not
+                            # output evidence. Persist real masks/text after the
+                            # timed rollout, without inventing a zero reward.
+                            length_dir = self.config.trainer.get("rollout_length_dir", None)
+                            if length_dir:
+                                self._dump_rollout_length_stats(batch, timing_raw, length_dir, epoch)
+                            output_dir = self.config.trainer.get("rollout_data_dir", None)
+                            if output_dir:
+                                self._dump_generations(
+                                    inputs=self.tokenizer.batch_decode(batch.batch["prompts"], skip_special_tokens=True),
+                                    outputs=self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True),
+                                    gts=[item.non_tensor_batch.get("reward_model", {}).get("ground_truth", None) for item in batch],
+                                    scores=[None] * len(batch),
+                                    reward_extra_infos_dict={
+                                        "response_token_ids": [r[m.bool()].detach().cpu().tolist()
+                                            for r, m in zip(batch.batch["responses"], batch.batch["response_mask"])],
+                                        "response_mask_length": batch.batch["response_mask"].sum(-1).cpu().tolist(),
+                                        **{key:batch.non_tensor_batch[key].tolist() for key in (
+                                            "rollout_rank", "vllm_raw_response_len", "vllm_finish_reason", "vllm_has_eos",
+                                            "vllm_raw_response_sha256", "vllm_raw_response_token_ids", "rollout_prompt_hash")
+                                            if key in batch.non_tensor_batch},
+                                    }, dump_path=output_dir)
                         metrics.update(
                             {
                                 "training/global_step": self.global_steps,
@@ -1869,6 +1937,10 @@ class RayPPOTrainer:
                     if esi_close_to_expiration:
                         print("Force saving checkpoint: ESI instance expiration approaching.")
                     with marked_timer("save_checkpoint", timing_raw, color="green"):
+                        if is_last_step and rollpacker and os.getenv("VERL_ROLLPACKER_RETIRE_COLD_CKPT") == "1":
+                            from verl.utils.rollpacker_tail_batching import retire_consumed_cold_checkpoint
+                            retire_consumed_cold_checkpoint(
+                                self.config.trainer.resume_from_path, self.config.trainer.default_local_dir)
                         self._save_checkpoint()
 
                 with marked_timer("stop_profile", timing_raw):

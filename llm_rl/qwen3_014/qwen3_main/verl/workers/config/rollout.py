@@ -125,6 +125,7 @@ class RolloutConfig(BaseConfig):
     # trainer before each generation window.
     aclgraph_bucket_plan_path: Optional[str] = None
     aclgraph_bucket_count: int = 0
+    rollpacker_static_buckets: bool = False
     # AdaFloor is an opt-in extension. Keeping the configuration as a mapping
     # lets older launchers omit it while allowing the shared rollout YAML to be
     # instantiated by the v0.14 dataclass.

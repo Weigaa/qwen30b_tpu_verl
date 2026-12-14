@@ -13,7 +13,9 @@ spec.loader.exec_module(module)
 
 
 @pytest.mark.parametrize("transposed", [False, True])
-def test_audit_loader_and_execution_layout(transposed):
+@pytest.mark.parametrize("availability_study", [False, True])
+def test_audit_loader_and_execution_layout(transposed, availability_study, monkeypatch):
+    monkeypatch.setenv("ADAFLOOR_EXPERT_AVAILABILITY_STUDY", "1" if availability_study else "0")
     gate = torch.arange(12).reshape(3, 4).float()
     up = gate + 100
     down = gate.t() + 200
@@ -29,6 +31,17 @@ def test_audit_loader_and_execution_layout(transposed):
     list(audit.capture((f"model.layers.0.mlp.experts.0.{p}.weight", value)
                       for p, value in (("gate_proj", gate), ("up_proj", up), ("down_proj", down))))
     assert audit.check("test")["checked"] == 3
+    if availability_study:
+        descriptors=experts._availability_checkpoint_digests
+        assert set(descriptors)=={(0,p) for p in ("gate_proj","up_proj","down_proj")}
+        assert all(len(digest)==64 and isinstance(shape,tuple)
+                   for digest,shape in descriptors.values())
+        audit.expected.clear()
+        assert experts._availability_checkpoint_digests==descriptors
+        list(audit.capture((f"model.layers.0.mlp.experts.0.{p}.weight", value)
+                          for p,value in (("gate_proj",gate),("up_proj",up),("down_proj",down))))
+    else:
+        assert not hasattr(experts,"_availability_checkpoint_digests")
     experts.w13_weight.zero_()
     with pytest.raises(RuntimeError, match="weight value audit failed"):
         audit.check("corrupted")

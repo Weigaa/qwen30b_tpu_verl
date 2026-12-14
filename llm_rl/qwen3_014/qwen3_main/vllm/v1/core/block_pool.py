@@ -326,7 +326,13 @@ class BlockPool:
                 block.ref_cnt += 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
+        if getattr(self,"_adafloor_profile_enabled",False):
+            self._record_live_block_peak()
         return ret
+
+    def _record_live_block_peak(self):
+        used=self.num_gpu_blocks-self.get_num_free_blocks()
+        self._adafloor_peak_used_blocks=max(getattr(self,"_adafloor_peak_used_blocks",0),used)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """
@@ -384,6 +390,8 @@ class BlockPool:
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
+        if getattr(self,"_adafloor_profile_enabled",False):
+            self._record_live_block_peak()
 
     def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         """Free a list of blocks. The blocks should be ordered by their

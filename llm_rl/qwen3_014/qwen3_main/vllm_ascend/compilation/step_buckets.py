@@ -3,7 +3,8 @@
 
 def configure_step_buckets(runner, sizes):
     normalized = [int(x) for x in sizes]
-    if not normalized or normalized != sorted(set(normalized)) or normalized[0] < 1 or normalized[-1] != 32:
+    maximum=int(getattr(runner,"max_num_reqs",32))
+    if not normalized or normalized != sorted(set(normalized)) or normalized[0] < 1 or normalized[-1] > maximum:
         raise ValueError(f"Invalid frozen step buckets: {sizes}")
     config = runner.compilation_config
     if normalized == list(config.cudagraph_capture_sizes):
